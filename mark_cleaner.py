@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Mark Cleaner - a small PySide6 + LaMa desktop inpainting tool.
+"""Mark Cleaner - a PySide6 + LaMa desktop inpainting tool.
 
 The LaMa ONNX model is downloaded beside this script after user confirmation.
+Preview mode is the default; Edit mode enables mask drawing.
 Use only on images you own or are authorized to edit.
 """
 from __future__ import annotations
@@ -24,6 +25,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -209,9 +211,10 @@ def show_error_dialog(
 
 
 class ImageCanvas(QWidget):
-    """Image viewer with brush and rectangular mask editing."""
+    """Image viewer with synchronized zoom/pan and optional mask editing."""
 
     mask_changed = Signal(object)
+    view_changed = Signal(float, object)
 
     def __init__(self, editable: bool = False, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -224,8 +227,14 @@ class ImageCanvas(QWidget):
         self._image_q: Optional[QImage] = None
         self._mask_q: Optional[QImage] = None
         self._mode = "brush"
+        self._interaction_mode = "preview"  # preview: pan; edit: draw mask
         self._brush_size = 28
         self._drawing = False
+        self._panning = False
+        self._space_pressed = False
+        self._pan_last: Optional[QPointF] = None
+        self._zoom = 1.0
+        self._center = QPointF(0.5, 0.5)
         self._start: Optional[QPoint] = None
         self._last: Optional[QPoint] = None
         self._rect_preview: Optional[QRectF] = None
@@ -239,6 +248,7 @@ class ImageCanvas(QWidget):
         self._mask = mask
         self._mask_q = qimage_from_mask(mask)
         self._drawing = False
+        self._panning = False
         self._rect_preview = None
         self.update()
 
@@ -247,14 +257,46 @@ class ImageCanvas(QWidget):
         self._mask_q = qimage_from_mask(mask)
         self.update()
 
+    def set_view(self, zoom: float, center: QPointF) -> None:
+        self._zoom = max(0.25, min(8.0, float(zoom)))
+        self._center = QPointF(
+            max(0.0, min(1.0, center.x())),
+            max(0.0, min(1.0, center.y())),
+        )
+        self._update_cursor()
+        self.update()
+
     def set_mode(self, mode: str) -> None:
         self._mode = mode
-        self.setCursor(
-            Qt.CursorShape.CrossCursor if mode == "brush" else Qt.CursorShape.CrossCursor
-        )
+        self._update_cursor()
+
+    def set_interaction_mode(self, mode: str) -> None:
+        """Switch between navigation (preview) and mask drawing (edit)."""
+        self._interaction_mode = "edit" if mode == "edit" else "preview"
+        self._drawing = False
+        self._rect_preview = None
+        self._update_cursor()
+        self.update()
+
+    def _update_cursor(self) -> None:
+        if self._panning:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._zoom > 1.0 and (
+            self._space_pressed or self._interaction_mode == "preview" or not self.editable
+        ):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self.editable and self._interaction_mode == "edit":
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def set_brush_size(self, size: int) -> None:
         self._brush_size = max(1, size)
+
+    def _fit_scale(self) -> float:
+        if self._image_q is None or self._image_q.width() <= 0 or self._image_q.height() <= 0:
+            return 1.0
+        return min(self.width() / self._image_q.width(), self.height() / self._image_q.height())
 
     def _target_rect(self) -> QRectF:
         if self._image_q is None:
@@ -263,10 +305,36 @@ class ImageCanvas(QWidget):
         ih = self._image_q.height()
         if iw <= 0 or ih <= 0:
             return QRectF()
-        scale = min(self.width() / iw, self.height() / ih)
+        scale = self._fit_scale() * self._zoom
         w = iw * scale
         h = ih * scale
-        return QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+        left = self.width() / 2 - self._center.x() * w
+        top = self.height() / 2 - self._center.y() * h
+        return QRectF(left, top, w, h)
+
+    def _clamp_center(self, center: QPointF) -> QPointF:
+        """Keep the image covering the viewport when it is larger than the viewport."""
+        target = self._target_rect()
+        if target.width() <= 0 or target.height() <= 0:
+            return QPointF(0.5, 0.5)
+        min_x = min(0.5, self.width() / (2.0 * target.width()))
+        min_y = min(0.5, self.height() / (2.0 * target.height()))
+        max_x = 1.0 - min_x
+        max_y = 1.0 - min_y
+        return QPointF(
+            max(min_x, min(max_x, center.x())),
+            max(min_y, min(max_y, center.y())),
+        )
+
+    def _emit_view(self, zoom: Optional[float] = None, center: Optional[QPointF] = None) -> None:
+        if zoom is not None:
+            self._zoom = max(0.25, min(8.0, float(zoom)))
+        if center is not None:
+            self._center = QPointF(center)
+        self._center = self._clamp_center(self._center)
+        self._update_cursor()
+        self.update()
+        self.view_changed.emit(self._zoom, QPointF(self._center))
 
     def _to_image_point(self, position: QPointF) -> Optional[QPoint]:
         if self._image is None:
@@ -305,10 +373,31 @@ class ImageCanvas(QWidget):
         self._mask_q = qimage_from_mask(self._mask)
         self.update()
 
+    def _begin_pan(self, position: QPointF) -> None:
+        self._panning = True
+        self._pan_last = QPointF(position)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
-        if not self.editable or event.button() != Qt.MouseButton.LeftButton:
+        position = event.position()
+        is_left = event.button() == Qt.MouseButton.LeftButton
+        is_space_pan = self._space_pressed and is_left
+        is_middle_pan = event.button() == Qt.MouseButton.MiddleButton
+        # Preview mode reserves the left button for panning. On the right canvas,
+        # left-drag also pans in edit mode because that canvas is never drawable.
+        left_pan = is_left and (
+            self._interaction_mode == "preview" or not self.editable
+        )
+        if is_space_pan or is_middle_pan or left_pan:
+            if self._image is not None and self._zoom > 1.0:
+                self._begin_pan(position)
+            # At 100% there is nowhere to pan; still consume the event so that
+            # preview mode can never accidentally paint a mask.
+            event.accept()
             return
-        point = self._to_image_point(event.position())
+        if not self.editable or self._interaction_mode != "edit" or not is_left:
+            return
+        point = self._to_image_point(position)
         if point is None or self._mask is None:
             return
         self._drawing = True
@@ -323,6 +412,20 @@ class ImageCanvas(QWidget):
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._panning and self._pan_last is not None:
+            position = event.position()
+            delta = position - self._pan_last
+            target = self._target_rect()
+            if target.width() > 0 and target.height() > 0:
+                # Dragging the image right/down moves its sampled center left/up.
+                new_center = QPointF(
+                    self._center.x() - delta.x() / target.width(),
+                    self._center.y() - delta.y() / target.height(),
+                )
+                self._pan_last = QPointF(position)
+                self._emit_view(center=new_center)
+            event.accept()
+            return
         if not self.editable or not self._drawing:
             return
         point = self._to_image_point(event.position())
@@ -337,6 +440,12 @@ class ImageCanvas(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._panning and event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.LeftButton):
+            self._panning = False
+            self._pan_last = None
+            self._update_cursor()
+            event.accept()
+            return
         if not self.editable or event.button() != Qt.MouseButton.LeftButton or not self._drawing:
             return
         point = self._to_image_point(event.position())
@@ -358,6 +467,64 @@ class ImageCanvas(QWidget):
             self.mask_changed.emit(self._mask.copy())
         event.accept()
 
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._image is None or self._image_q is None:
+            return
+        angle_delta = event.angleDelta().y()
+        pixel_delta = event.pixelDelta().y()
+        if angle_delta:
+            factor = 1.2 ** (angle_delta / 120.0)
+        elif pixel_delta:
+            # Trackpads often provide high-resolution pixel deltas instead of wheel steps.
+            factor = 1.0015 ** pixel_delta
+        else:
+            return
+
+        new_zoom = max(0.25, min(8.0, self._zoom * factor))
+        pointer = event.position()
+        old_rect = self._target_rect()
+        if old_rect.contains(pointer):
+            anchor_x = (pointer.x() - old_rect.left()) / old_rect.width()
+            anchor_y = (pointer.y() - old_rect.top()) / old_rect.height()
+        else:
+            pointer = QPointF(self.width() / 2, self.height() / 2)
+            anchor_x, anchor_y = self._center.x(), self._center.y()
+
+        new_width = self._image_q.width() * self._fit_scale() * new_zoom
+        new_height = self._image_q.height() * self._fit_scale() * new_zoom
+        new_center = QPointF(
+            anchor_x - (pointer.x() - self.width() / 2) / new_width,
+            anchor_y - (pointer.y() - self.height() / 2) / new_height,
+        )
+        self._emit_view(zoom=new_zoom, center=new_center)
+        event.accept()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_pressed = True
+            self._update_cursor()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_pressed = False
+            if not self._panning:
+                self._update_cursor()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._update_cursor()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self._panning:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
+
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#202124"))
@@ -366,6 +533,7 @@ class ImageCanvas(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "打开图片开始编辑")
             return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setClipRect(self.rect())
         target = self._target_rect()
         painter.drawImage(target, self._image_q)
         if self.editable and self._mask_q is not None:
@@ -518,18 +686,57 @@ class LamaInpainter:
         image_tensor = np.transpose(image_array, (2, 0, 1))[None, ...].astype(np.float32)
         mask_tensor = mask_array[None, None, ...].astype(np.float32)
 
-        prediction = self.session.run(
-            [self.output_name],
-            {self.image_input: image_tensor, self.mask_input: mask_tensor},
-        )[0]
-        prediction = np.asarray(prediction, dtype=np.float32)
-        if prediction.ndim != 4 or prediction.shape[1] != 3:
-            raise RuntimeError(f"模型输出形状异常：{prediction.shape}")
-        prediction = prediction[0].transpose(1, 2, 0)
-        if float(np.nanmax(prediction)) <= 1.5:
-            prediction = prediction * 255.0
-        prediction = np.nan_to_num(prediction, nan=0.0, posinf=255.0, neginf=0.0)
-        prediction = np.clip(prediction, 0, 255).astype(np.uint8)
+        input_feed = {self.image_input: image_tensor, self.mask_input: mask_tensor}
+
+        def run_and_validate(session):
+            raw = np.asarray(session.run([self.output_name], input_feed)[0], dtype=np.float32)
+            if raw.ndim != 4 or raw.shape[0] != 1 or raw.shape[1] != 3:
+                raise RuntimeError(f"模型输出形状异常：{raw.shape}")
+            if not np.isfinite(raw).all():
+                raise RuntimeError("模型输出包含 NaN 或 Inf，结果不可信。")
+            values = raw[0].transpose(1, 2, 0)
+            raw_min = float(values.min())
+            raw_max = float(values.max())
+            # Common LaMa exports either return [0, 255], [0, 1], or [-1, 1].
+            if raw_min >= -0.05 and raw_max <= 1.5:
+                values = values * 255.0
+            elif raw_min < -0.05 and raw_min >= -1.05 and raw_max <= 1.05:
+                values = (values + 1.0) * 127.5
+            values = np.clip(values, 0, 255).astype(np.uint8)
+
+            selected = np.asarray(mask_512, dtype=np.uint8) > 127
+            if np.any(selected):
+                source_selected = image_array[selected] * 255.0
+                output_selected = values[selected]
+                source_level = float(np.mean(source_selected))
+                output_p95 = float(np.percentile(output_selected, 95))
+                # A near-zero prediction over a visibly non-black selected area is
+                # a strong indicator of a broken provider/output, not a useful fill.
+                if source_level > 28.0 and output_p95 < 2.0:
+                    raise RuntimeError(
+                        "模型输出在选区内几乎全黑，已阻止生成黑色修复块。"
+                    )
+            return values
+
+        active_providers = list(self.session.get_providers())
+        try:
+            prediction = run_and_validate(self.session)
+        except Exception as first_error:
+            # On Apple Silicon, a provider-specific numerical issue can occasionally
+            # yield a corrupt patch. Retry once with CPU before reporting the failure.
+            if "CoreMLExecutionProvider" not in active_providers:
+                raise
+            try:
+                cpu_session = self.ort.InferenceSession(
+                    str(self.model_path), providers=["CPUExecutionProvider"]
+                )
+                self.session = cpu_session
+                prediction = run_and_validate(self.session)
+            except Exception as cpu_error:
+                raise RuntimeError(
+                    "CoreML 推理结果异常，已自动切换 CPU 重试，但仍未得到有效结果。\n"
+                    f"CoreML 错误：{first_error}\nCPU 错误：{cpu_error}"
+                ) from cpu_error
         filled_crop = np.asarray(
             Image.fromarray(prediction, mode="RGB").resize(
                 (crop.shape[1], crop.shape[0]), Image.Resampling.LANCZOS
@@ -572,13 +779,33 @@ class InpaintWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.progress.emit("正在加载 LaMa 模型并初始化推理引擎…", 0)
-            engine = self.engine or LamaInpainter(self.model_path)
+            if self.engine is None:
+                raise RuntimeError("LaMa 推理引擎尚未预加载，请等待模型初始化完成。")
             self.progress.emit("正在修复选定区域…", 0)
-            result = engine.inpaint(self.image, self.mask)
-            self.completed.emit(self.version, result, engine, "")
+            result = self.engine.inpaint(self.image, self.mask)
+            self.completed.emit(self.version, result, self.engine, "")
         except Exception:
             self.completed.emit(self.version, None, self.engine, traceback.format_exc())
+
+
+class ModelLoadWorker(QThread):
+    """Initialise ONNX Runtime in the background immediately after startup/download."""
+
+    completed = Signal(object)
+    failed = Signal(str, str)
+    progress = Signal(str)
+
+    def __init__(self, model_path: Path) -> None:
+        super().__init__()
+        self.model_path = model_path
+
+    def run(self) -> None:
+        try:
+            self.progress.emit("正在预加载 LaMa 模型并初始化推理引擎…")
+            engine = LamaInpainter(self.model_path)
+            self.completed.emit(engine)
+        except Exception as exc:
+            self.failed.emit(str(exc), traceback.format_exc())
 
 
 class ModelDownloadWorker(QThread):
@@ -610,8 +837,12 @@ class MarkCleanerWindow(QMainWindow):
 
         self.model_path = Path(model_path).expanduser() if model_path else DEFAULT_MODEL_PATH
         self.engine: Optional[LamaInpainter] = None
+        self.model_load_worker: Optional[ModelLoadWorker] = None
         self.worker: Optional[InpaintWorker] = None
         self.model_download_worker: Optional[ModelDownloadWorker] = None
+        self._model_download_succeeded = False
+        self.zoom_factor = 1.0
+        self.view_center = QPointF(0.5, 0.5)
         self.preview_version = 0
         self.preview_pending = False
         self.preview_timer = QTimer(self)
@@ -630,6 +861,7 @@ class MarkCleanerWindow(QMainWindow):
         self.undo_stack: list[np.ndarray] = []
         self.redo_stack: list[np.ndarray] = []
         self._dirty = False
+        self.interaction_mode = "preview"
 
         self._build_ui()
         self._build_shortcuts()
@@ -655,6 +887,19 @@ class MarkCleanerWindow(QMainWindow):
         ):
             toolbar.addWidget(button)
         toolbar.addSpacing(10)
+        toolbar.addWidget(QLabel("视图模式"))
+        self.btn_preview_mode = QPushButton("预览")
+        self.btn_edit_mode = QPushButton("编辑")
+        self.btn_preview_mode.setCheckable(True)
+        self.btn_edit_mode.setCheckable(True)
+        self.btn_preview_mode.setChecked(True)
+        self.view_mode_group = QButtonGroup(self)
+        self.view_mode_group.setExclusive(True)
+        self.view_mode_group.addButton(self.btn_preview_mode)
+        self.view_mode_group.addButton(self.btn_edit_mode)
+        toolbar.addWidget(self.btn_preview_mode)
+        toolbar.addWidget(self.btn_edit_mode)
+        toolbar.addSpacing(8)
         toolbar.addWidget(QLabel("工具"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("画笔涂抹", "brush")
@@ -668,6 +913,21 @@ class MarkCleanerWindow(QMainWindow):
         self.brush_spin.setSuffix(" px")
         self.brush_spin.setMaximumWidth(90)
         toolbar.addWidget(self.brush_spin)
+        toolbar.addSpacing(10)
+        self.btn_zoom_out = QPushButton("−")
+        self.btn_zoom_out.setToolTip("缩小（鼠标滚轮向下）")
+        self.btn_zoom_out.setFixedWidth(34)
+        self.btn_zoom_in = QPushButton("＋")
+        self.btn_zoom_in.setToolTip("放大（鼠标滚轮向上）")
+        self.btn_zoom_in.setFixedWidth(34)
+        self.btn_zoom_fit = QPushButton("适应窗口")
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setMinimumWidth(52)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        toolbar.addWidget(self.btn_zoom_out)
+        toolbar.addWidget(self.zoom_label)
+        toolbar.addWidget(self.btn_zoom_in)
+        toolbar.addWidget(self.btn_zoom_fit)
         toolbar.addStretch(1)
         root.addLayout(toolbar)
 
@@ -679,7 +939,7 @@ class MarkCleanerWindow(QMainWindow):
         for button in (self.btn_undo, self.btn_redo, self.btn_clear, self.btn_reprocess):
             editbar.addWidget(button)
         editbar.addStretch(1)
-        editbar.addWidget(QLabel("左侧标记需要去除的部分，然后点击「开始修复」查看效果。"))
+        editbar.addWidget(QLabel("预览模式：左键拖动画面；编辑模式：左键绘制；中键/空格+左键始终可平移。左右同步。"))
         root.addLayout(editbar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -727,10 +987,17 @@ class MarkCleanerWindow(QMainWindow):
         self.btn_prev.clicked.connect(lambda: self.navigate(-1))
         self.btn_next.clicked.connect(lambda: self.navigate(1))
         self.btn_model.clicked.connect(self.choose_model)
-        self.btn_download_model.clicked.connect(self.start_model_download)
+        self.btn_download_model.clicked.connect(self.model_action)
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
+        self.btn_preview_mode.clicked.connect(lambda: self.set_interaction_mode("preview"))
+        self.btn_edit_mode.clicked.connect(lambda: self.set_interaction_mode("edit"))
         self.brush_spin.valueChanged.connect(self.edit_canvas.set_brush_size)
         self.edit_canvas.mask_changed.connect(self._on_mask_changed)
+        self.edit_canvas.view_changed.connect(self._on_view_changed)
+        self.preview_canvas.view_changed.connect(self._on_view_changed)
+        self.btn_zoom_in.clicked.connect(lambda: self.set_zoom(self.zoom_factor * 1.25))
+        self.btn_zoom_out.clicked.connect(lambda: self.set_zoom(self.zoom_factor / 1.25))
+        self.btn_zoom_fit.clicked.connect(self.reset_view)
         self.btn_undo.clicked.connect(self.undo)
         self.btn_redo.clicked.connect(self.redo)
         self.btn_clear.clicked.connect(self.clear_mask)
@@ -757,19 +1024,55 @@ class MarkCleanerWindow(QMainWindow):
     def _mode_changed(self) -> None:
         self.edit_canvas.set_mode(str(self.mode_combo.currentData()))
 
+    def set_interaction_mode(self, mode: str) -> None:
+        """Set the application-wide Preview/Edit interaction mode."""
+        self.interaction_mode = "edit" if mode == "edit" else "preview"
+        self.edit_canvas.set_interaction_mode(self.interaction_mode)
+        self.preview_canvas.set_interaction_mode(self.interaction_mode)
+        self.btn_preview_mode.setChecked(self.interaction_mode == "preview")
+        self.btn_edit_mode.setChecked(self.interaction_mode == "edit")
+        self.mode_combo.setEnabled(self.interaction_mode == "edit")
+        self.brush_spin.setEnabled(self.interaction_mode == "edit")
+        if self.source_rgb is not None:
+            if self.interaction_mode == "preview":
+                self.status_label.setText("预览模式：拖动鼠标可平移画面；切换到编辑模式后可绘制遮罩。")
+            else:
+                self.status_label.setText("编辑模式：使用左键绘制或框选；按住空格+左键可平移画面。")
+
+    def _on_view_changed(self, zoom: float, center: QPointF) -> None:
+        """Keep both canvases at the same zoom and image-space center."""
+        self.zoom_factor = max(0.25, min(8.0, float(zoom)))
+        self.edit_canvas.set_view(self.zoom_factor, QPointF(center))
+        self.view_center = self.edit_canvas._clamp_center(QPointF(center))
+        self.edit_canvas.set_view(self.zoom_factor, self.view_center)
+        self.preview_canvas.set_view(self.zoom_factor, self.view_center)
+        self.zoom_label.setText(f"{round(self.zoom_factor * 100)}%")
+
+    def set_zoom(self, zoom: float) -> None:
+        self._on_view_changed(zoom, self.view_center)
+
+    def reset_view(self) -> None:
+        self._on_view_changed(1.0, QPointF(0.5, 0.5))
+
     def _update_actions(self) -> None:
         has_image = self.source_rgb is not None
         has_mask = self.mask is not None and bool(np.any(self.mask))
         model_ready = model_is_valid(self.model_path)
-        worker_busy = self.worker is not None and self.worker.isRunning()
-        download_busy = (
-            self.model_download_worker is not None
-            and self.model_download_worker.isRunning()
-        )
+        # Keep controls locked until the QThread finished signal clears its reference.
+        worker_busy = self.worker is not None
+        model_load_busy = self.model_load_worker is not None
+        download_busy = self.model_download_worker is not None
         self.btn_open.setEnabled(not worker_busy)
         self.btn_folder.setEnabled(not worker_busy)
-        self.btn_model.setEnabled(not worker_busy and not download_busy)
+        self.btn_zoom_in.setEnabled(has_image)
+        self.btn_zoom_out.setEnabled(has_image)
+        self.btn_zoom_fit.setEnabled(has_image)
+        self.btn_model.setEnabled(not worker_busy and not model_load_busy and not download_busy)
         self.edit_canvas.setEnabled(not worker_busy)
+        self.btn_preview_mode.setEnabled(has_image and not worker_busy)
+        self.btn_edit_mode.setEnabled(has_image and not worker_busy)
+        self.mode_combo.setEnabled(has_image and not worker_busy and self.interaction_mode == "edit")
+        self.brush_spin.setEnabled(has_image and not worker_busy and self.interaction_mode == "edit")
         self.btn_prev.setEnabled(
             not worker_busy
             and len(self.directory_images) > 1
@@ -784,7 +1087,8 @@ class MarkCleanerWindow(QMainWindow):
         self.btn_redo.setEnabled(bool(self.redo_stack) and not worker_busy)
         self.btn_clear.setEnabled(has_mask and not worker_busy)
         self.btn_reprocess.setEnabled(
-            has_image and has_mask and model_ready and not worker_busy and not download_busy
+            has_image and has_mask and model_ready and self.engine is not None
+            and not worker_busy and not model_load_busy and not download_busy
         )
         self.btn_reprocess.setText(
             "重新修复" if has_mask and self.preview_rgb is not None else "开始修复"
@@ -793,8 +1097,13 @@ class MarkCleanerWindow(QMainWindow):
         self.btn_save.setEnabled(has_result and not worker_busy)
         self.btn_save_as.setEnabled(has_result and not worker_busy)
         self.btn_cancel.setEnabled(has_mask and not worker_busy)
-        self.btn_download_model.setEnabled(not download_busy and not worker_busy)
-        self.btn_download_model.setText("重新下载模型" if model_ready else "下载模型")
+        self.btn_download_model.setEnabled(
+            not download_busy and not worker_busy and not model_load_busy
+        )
+        if model_ready and self.engine is None:
+            self.btn_download_model.setText("预加载模型")
+        else:
+            self.btn_download_model.setText("重新下载模型" if model_ready else "下载模型")
 
     def _on_mask_changed(self, new_mask: np.ndarray) -> None:
         if self.mask is None:
@@ -812,8 +1121,10 @@ class MarkCleanerWindow(QMainWindow):
         if self.source_rgb is not None:
             self.preview_canvas.set_content(self.source_rgb)
         self._update_actions()
-        if model_is_valid(self.model_path):
+        if self.engine is not None:
             self.status_label.setText("选区已更新。确认遮罩后，点击「开始修复」。")
+        elif model_is_valid(self.model_path):
+            self.status_label.setText("选区已更新；LaMa 模型正在预加载，请稍候。")
         else:
             self.status_label.setText("选区已更新；尚未下载模型，请先点击「下载模型」。")
 
@@ -827,7 +1138,13 @@ class MarkCleanerWindow(QMainWindow):
                 f"未找到模型文件：\n{self.model_path}\n\n请先点击「下载模型」。",
             )
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self.engine is None:
+            QMessageBox.information(
+                self, "模型正在预加载",
+                "LaMa 模型正在初始化，请稍候，预加载完成后即可开始修复。",
+            )
+            return
+        if self.worker is not None:
             return
         self.preview_version += 1
         self.preview_pending = False
@@ -836,13 +1153,17 @@ class MarkCleanerWindow(QMainWindow):
     def _start_preview(self) -> None:
         if self.source_rgb is None or self.mask is None or not np.any(self.mask):
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self.worker is not None:
             return
         self.preview_pending = False
         version = self.preview_version
+        if self.engine is None:
+            self.status_label.setText("LaMa 模型尚未预加载完成。")
+            return
+        self.progress.setRange(0, 100)
         self.progress.setVisible(True)
         self.progress.setValue(0)
-        self.status_label.setText("正在启动修复引擎…")
+        self.status_label.setText("正在修复选定区域…")
         self._update_actions()
         self.worker = InpaintWorker(
             version=version,
@@ -890,9 +1211,9 @@ class MarkCleanerWindow(QMainWindow):
             QTimer.singleShot(0, self._start_preview)
 
     def _check_model_on_startup(self) -> None:
+        """If a model exists, preload it immediately; otherwise offer downloading it."""
         if model_is_valid(self.model_path):
-            self.status_label.setText(f"LaMa 模型已就绪：{self.model_path}")
-            self._update_actions()
+            self.start_model_preload()
             return
 
         message = QMessageBox(self)
@@ -912,13 +1233,78 @@ class MarkCleanerWindow(QMainWindow):
         if message.clickedButton() is download_button:
             self.start_model_download()
         else:
-            self.status_label.setText("尚未下载模型。绘制选区后，请先点击「下载模型」。")
+            self.status_label.setText("尚未下载模型。可随时点击「下载模型」。")
         self._update_actions()
 
-    def start_model_download(self) -> None:
-        if self.model_download_worker is not None and self.model_download_worker.isRunning():
+    def start_model_preload(self) -> None:
+        """Load the model/session in a worker thread to keep the UI responsive."""
+        if not model_is_valid(self.model_path):
+            self.status_label.setText("没有找到有效模型，请先下载或选择 ONNX 模型。")
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self.model_load_worker is not None:
+            return
+        if self.engine is not None:
+            try:
+                if self.engine.model_path.resolve() == self.model_path.resolve():
+                    self.status_label.setText("LaMa 模型已预加载，可以开始修复。")
+                    self._update_actions()
+                    return
+            except OSError:
+                pass
+        self.engine = None
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self.status_label.setText("正在后台预加载 LaMa 模型…")
+        self.model_load_worker = ModelLoadWorker(self.model_path)
+        self.model_load_worker.progress.connect(self._on_model_load_progress)
+        self.model_load_worker.completed.connect(self._on_model_load_completed)
+        self.model_load_worker.failed.connect(self._on_model_load_failed)
+        self.model_load_worker.finished.connect(self._on_model_load_finished)
+        self.model_load_worker.start()
+        self._update_actions()
+
+    def _on_model_load_progress(self, message: str) -> None:
+        self.status_label.setText(message)
+
+    def _on_model_load_completed(self, engine: LamaInpainter) -> None:
+        self.engine = engine
+        self.status_label.setText(
+            f"LaMa 模型预加载完成（{', '.join(engine.session.get_providers())}）。可以开始修复。"
+        )
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        self._update_actions()
+
+    def _on_model_load_failed(self, summary: str, details: str) -> None:
+        self.engine = None
+        self.status_label.setText("LaMa 模型预加载失败。可重新加载模型或检查模型文件。")
+        show_error_dialog(
+            self,
+            "模型预加载失败",
+            summary or "初始化 LaMa ONNX 推理引擎时发生错误。",
+            details,
+        )
+
+    def _on_model_load_finished(self) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.model_load_worker = None
+        self._update_actions()
+
+    def model_action(self) -> None:
+        """Use the model toolbar button to preload an existing model or redownload it."""
+        if model_is_valid(self.model_path) and self.engine is None:
+            self.start_model_preload()
+        else:
+            self.start_model_download()
+
+    def start_model_download(self) -> None:
+        if self.model_download_worker is not None:
+            return
+        if self.model_load_worker is not None:
+            QMessageBox.information(self, "模型正在预加载", "模型初始化结束后再重新下载。")
+            return
+        if self.worker is not None:
             QMessageBox.information(self, "正在修复", "当前修复结束后再下载或更换模型。")
             return
         if model_is_valid(self.model_path):
@@ -931,7 +1317,7 @@ class MarkCleanerWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
 
-        self.engine = None
+        self._model_download_succeeded = False
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -945,13 +1331,11 @@ class MarkCleanerWindow(QMainWindow):
         self._update_actions()
 
     def _on_model_download_completed(self, path: str) -> None:
+        self._model_download_succeeded = True
         self.engine = None
+        self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        self.status_label.setText(f"模型下载完成：{path}")
-        QMessageBox.information(
-            self, "模型下载完成",
-            f"LaMa 模型已下载并保存：\n{path}\n\n现在可以选择图片、标记区域并点击「开始修复」。",
-        )
+        self.status_label.setText(f"模型下载完成，准备预加载：{path}")
 
     def _on_model_download_failed(self, summary: str, details: str) -> None:
         self.status_label.setText("模型下载失败。可检查网络后重新点击「下载模型」。")
@@ -966,6 +1350,8 @@ class MarkCleanerWindow(QMainWindow):
         self.progress.setVisible(False)
         self.model_download_worker = None
         self._update_actions()
+        if self._model_download_succeeded and model_is_valid(self.model_path):
+            QTimer.singleShot(0, self.start_model_preload)
 
     def open_image_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1044,6 +1430,9 @@ class MarkCleanerWindow(QMainWindow):
             self.preview_timer.stop()
             self.edit_canvas.set_content(self.source_rgb, self.mask)
             self.preview_canvas.set_content(self.source_rgb)
+            self.edit_canvas.set_interaction_mode(self.interaction_mode)
+            self.preview_canvas.set_interaction_mode(self.interaction_mode)
+            self.reset_view()
             self.status_label.setText(f"{path.name}  |  {rgb.shape[1]} × {rgb.shape[0]}")
             self.setWindowTitle(f"{APP_NAME} — {path.name}")
             self._refresh_directory_position(path)
@@ -1075,10 +1464,13 @@ class MarkCleanerWindow(QMainWindow):
         self.load_image(self.directory_images[new_index], skip_prompt=True)
 
     def choose_model(self) -> None:
-        if self.worker is not None and self.worker.isRunning():
+        if self.worker is not None:
             QMessageBox.information(self, "模型正在使用", "当前修复任务结束后再切换模型。")
             return
-        if self.model_download_worker is not None and self.model_download_worker.isRunning():
+        if self.model_load_worker is not None:
+            QMessageBox.information(self, "模型正在预加载", "当前模型初始化结束后再切换模型。")
+            return
+        if self.model_download_worker is not None:
             QMessageBox.information(self, "模型正在下载", "下载结束后再切换模型。")
             return
         path, _ = QFileDialog.getOpenFileName(
@@ -1098,7 +1490,8 @@ class MarkCleanerWindow(QMainWindow):
             return
         self.model_path = selected_path
         self.engine = None
-        self.status_label.setText(f"已指定模型：{self.model_path}")
+        self.status_label.setText(f"已指定模型，开始预加载：{self.model_path}")
+        self.start_model_preload()
         self._update_actions()
 
     def _push_undo(self) -> None:
@@ -1149,7 +1542,7 @@ class MarkCleanerWindow(QMainWindow):
         self._apply_mask_state()
 
     def cancel_edit(self) -> None:
-        if self.worker is not None and self.worker.isRunning():
+        if self.worker is not None:
             return
         if self.source_rgb is None or self.mask is None:
             return
@@ -1223,15 +1616,8 @@ class MarkCleanerWindow(QMainWindow):
             return
         if not self._dirty:
             return
-        # answer = QMessageBox.question(
-        #     self,
-        #     "覆盖原图",
-        #     f"将修复结果覆盖保存到：\n{self.current_path}\n\n此操作不可自动撤销。是否继续？",
-        #     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        #     QMessageBox.StandardButton.No,
-        # )
-        # if answer != QMessageBox.StandardButton.Yes:
-        #     return
+        # The button is explicitly labelled "保存（覆盖当前图片）";
+        # do not ask for a second confirmation here.
         self._save_and_commit(self.current_path)
 
     def save_as(self) -> None:
@@ -1240,12 +1626,22 @@ class MarkCleanerWindow(QMainWindow):
         default_name = self.current_path.with_name(
             f"{self.current_path.stem}_修复后{self.current_path.suffix}"
         )
-        path, selected_filter = QFileDialog.getSaveFileName(
-            self,
-            "修复结果另存为",
-            str(default_name),
-            "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp);;TIFF (*.tif *.tiff);;BMP (*.bmp)",
-        )
+        save_dialog = QFileDialog(self, "修复结果另存为", str(default_name.parent))
+        save_dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        save_dialog.setNameFilters([
+            "PNG (*.png)",
+            "JPEG (*.jpg *.jpeg)",
+            "WebP (*.webp)",
+            "TIFF (*.tif *.tiff)",
+            "BMP (*.bmp)",
+        ])
+        save_dialog.selectFile(default_name.name)
+        save_dialog.setOption(QFileDialog.Option.DontConfirmOverwrite, True)
+        if save_dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected_files = save_dialog.selectedFiles()
+        path = selected_files[0] if selected_files else ""
+        selected_filter = save_dialog.selectedNameFilter()
         if not path:
             return
         target = Path(path)
@@ -1258,16 +1654,7 @@ class MarkCleanerWindow(QMainWindow):
                 "BMP (*.bmp)": ".bmp",
             }
             target = target.with_suffix(suffix_map.get(selected_filter, ".png"))
-        if target.exists():
-            answer = QMessageBox.question(
-                self,
-                "确认覆盖",
-                f"文件已存在：\n{target}\n\n是否覆盖？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        # Save As is an explicit destination choice; overwrite without a second prompt.
         self._save_and_commit(target)
 
     def _save_and_commit(self, target: Path) -> None:
@@ -1299,7 +1686,7 @@ class MarkCleanerWindow(QMainWindow):
         if not self._confirm_discard():
             event.ignore()
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self.worker is not None:
             QMessageBox.information(
                 self,
                 "正在修复",
@@ -1307,9 +1694,15 @@ class MarkCleanerWindow(QMainWindow):
             )
             event.ignore()
             return
-        if self.model_download_worker is not None and self.model_download_worker.isRunning():
+        if self.model_download_worker is not None:
             QMessageBox.information(
                 self, "正在下载模型", "模型下载尚未结束，请下载完成后再退出。"
+            )
+            event.ignore()
+            return
+        if self.model_load_worker is not None:
+            QMessageBox.information(
+                self, "正在预加载模型", "模型初始化尚未结束，请预加载完成后再退出。"
             )
             event.ignore()
             return
